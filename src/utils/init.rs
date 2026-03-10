@@ -15,22 +15,22 @@ pub fn initialize_v8() {
 pub fn load_script<'s>(
     scope: &mut v8::HandleScope<'s>,
     name: &str,
-    source: &str
+    source: &str,
 ) -> v8::Local<'s, v8::Script> {
     let name = v8::String::new(scope, name).unwrap();
     let source = v8::String::new(scope, source).unwrap();
     let source_map_url = v8::String::empty(scope);
     let origin = v8::ScriptOrigin::new(
-      scope,
-      name.into(),
-      0,
-      0,
-      false,
-      123,
-      source_map_url.into(),
-      true,
-      false,
-      false,
+        scope,
+        name.into(),
+        0,
+        0,
+        false,
+        123,
+        source_map_url.into(),
+        true,
+        false,
+        false,
     );
 
     v8::Script::compile(scope, source, Some(&origin)).unwrap()

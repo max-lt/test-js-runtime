@@ -1,6 +1,6 @@
+use actix_web::http::StatusCode;
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
-use actix_web::http::StatusCode;
 
 use super::JsRequest;
 use super::JsResponse;
@@ -33,8 +33,6 @@ impl Into<HttpResponse> for JsResponse {
 
         let body = self.body.unwrap_or_default();
 
-        HttpResponse::build(status)
-            .content_type(ct)
-            .body(body)
+        HttpResponse::build(status).content_type(ct).body(body)
     }
 }

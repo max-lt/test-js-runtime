@@ -6,7 +6,7 @@ pub use message::RuntimeMessage;
 pub use runtime::JsRuntime;
 
 pub struct TaskHandler {
-    pub(super) tasks: std::collections::HashMap<u32, v8::Global<v8::Function>>,
+    pub(crate) tasks: std::collections::HashMap<u32, v8::Global<v8::Function>>,
     next_id: u32,
 }
 
@@ -20,35 +20,33 @@ impl TaskHandler {
 
     pub fn create(&mut self, callback: v8::Global<v8::Function>) -> u32 {
         let id = self.next_id;
-
         self.next_id += 1;
-
         self.tasks.insert(id, callback);
-
         id
     }
+}
 
-    pub fn remove(&mut self, id: u32) {
-        self.tasks.remove(&id);
-    }
+/// Message sent from JS to the scheduler (e.g. "please fetch this URL")
+pub struct SchedulerMessage {
+    pub id: u32,
+    pub url: String,
+}
+
+/// Message sent from the scheduler back to the event loop (e.g. "fetch done, here's the result")
+pub struct CallbackMessage {
+    pub id: u32,
+    pub status: u16,
+    pub body: String,
 }
 
 pub struct JsState {
     pub handler: Option<v8::Global<v8::Function>>,
     pub timer: Option<std::time::Instant>,
-}
-
-impl Default for JsState {
-    fn default() -> Self {
-        JsState {
-            handler: None,
-            timer: None,
-        }
-    }
+    pub tasks: TaskHandler,
+    pub scheduler_tx: tokio::sync::mpsc::UnboundedSender<SchedulerMessage>,
 }
 
 pub type JsStateRef = std::rc::Rc<std::cell::RefCell<JsState>>;
-
 
 #[cfg(test)]
 mod tests {

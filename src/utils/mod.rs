@@ -15,7 +15,11 @@ pub fn assign<'a>(
     object.set(scope, key.into(), value);
 }
 
-pub fn get<'a>(scope: &mut v8::HandleScope<'a>, object: v8::Local<'a, v8::Object>, key: &str) -> v8::Local<'a, v8::Value> {
+pub fn get<'a>(
+    scope: &mut v8::HandleScope<'a>,
+    object: v8::Local<'a, v8::Object>,
+    key: &str,
+) -> v8::Local<'a, v8::Value> {
     let key = v8::String::new(scope, &key).unwrap();
     object.get(scope, key.into()).unwrap()
 }

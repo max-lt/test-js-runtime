@@ -23,11 +23,11 @@ async function handleRequest(request) {
   //   .then((res) => res.json())
   //   .then((res) => res.ip);
 
-  const text = await fetch("https://registry.arq.pw/docker.svg").then((res) =>
+  const text = await fetch("https://httpbin.workers.rocks/uuid").then((res) =>
     res.text()
   );
 
-  return new Response(`Fetch:` + text, {
-    headers: { "content-type": "text/plain" },
+  return new Response(text, {
+    headers: { "content-type": "application/json" },
   });
 }

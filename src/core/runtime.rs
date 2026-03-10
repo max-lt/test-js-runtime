@@ -13,10 +13,12 @@ use crate::utils;
 use crate::utils::init::initialize_v8;
 use crate::utils::inspect::inspect_v8_value;
 
+use super::CallbackMessage;
 use super::JsState;
 use super::JsStateRef;
 use super::RuntimeBasicMessage;
 use super::RuntimeMessage;
+use super::SchedulerMessage;
 use super::TaskHandler;
 
 #[derive(Debug, PartialEq)]
@@ -37,12 +39,9 @@ impl std::error::Error for EvalError {}
 pub struct JsRuntime {
     pub(crate) isolate: v8::OwnedIsolate,
     pub(crate) context: Global<Context>,
-}
-
-async fn async_op() -> String {
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-
-    "Hello from async".to_string()
+    pub(crate) callback_rx: tokio::sync::mpsc::UnboundedReceiver<CallbackMessage>,
+    pub(crate) callback_tx: tokio::sync::mpsc::UnboundedSender<CallbackMessage>,
+    pub(crate) scheduler_rx: tokio::sync::mpsc::UnboundedReceiver<SchedulerMessage>,
 }
 
 extern "C" fn promise_reject_callback(message: v8::PromiseRejectMessage) {
@@ -129,7 +128,6 @@ fn message_from_worker(
         }
         "fetch" => {
             let request = utils::get(scope, message, "request");
-            println!("request: {:?}", inspect_v8_value(request, scope));
             let request = request.to_object(scope).unwrap();
             let url = utils::get(scope, request, "url").to_rust_string_lossy(scope);
 
@@ -142,41 +140,17 @@ fn message_from_worker(
                 }
             };
 
-            // Convert callback into a global handle
-            // let callback = v8::Global::new(scope, callback);
-            // let state = scope.get_slot::<JsStateRef>().unwrap();
+            // Store callback as a Global handle (survives this scope)
+            let callback = v8::Global::new(scope, callback);
 
-            let response = {
-                let response = v8::Object::new(scope);
+            let state = scope.get_slot::<JsStateRef>().unwrap();
+            let mut state = state.borrow_mut();
 
-                let body = v8::String::new(scope, &format!("Response for {}", url)).unwrap();
+            // Register callback, get an ID
+            let id = state.tasks.create(callback);
 
-                let options = v8::Object::new(scope);
-
-                let status = v8::Integer::new(scope, 200);
-                utils::assign(scope, options, "status", status.into());
-
-                let status_text = v8::String::new(scope, "OK").unwrap();
-                utils::assign(scope, options, "statusText", status_text.into());
-
-                let headers = {
-                    let headers = v8::Object::new(scope);
-
-                    let content_type = v8::String::new(scope, "text/plain").unwrap();
-                    utils::assign(scope, headers, "content-type", content_type.into());
-
-                    headers
-                };
-                utils::assign(scope, options, "headers", headers.into());
-
-                utils::assign(scope, response, "body", body.into());
-
-                response
-            };
-
-            let undefined = v8::undefined(scope).into();
-
-            callback.call(scope, undefined, &[response.into()]);
+            // Send to the async scheduler (returns immediately)
+            let _ = state.scheduler_tx.send(SchedulerMessage { id, url });
         }
         _ => {
             println!("Unknown message kind: {}", kind);
@@ -281,6 +255,11 @@ impl JsRuntime {
 
         let from_snapshot = snapshot.is_some();
 
+        // Channels: JS -> scheduler (fetch requests) and scheduler -> event loop (results)
+        let (scheduler_tx, scheduler_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SchedulerMessage>();
+        let (callback_tx, callback_rx) = tokio::sync::mpsc::unbounded_channel::<CallbackMessage>();
+
         let mut rt = {
             let mut isolate = match snapshot {
                 Some(snapshot) => {
@@ -301,14 +280,25 @@ impl JsRuntime {
 
                 let scope = &mut ContextScope::new(scope, context);
 
-                scope.set_slot(Rc::new(RefCell::new(JsState::default())));
+                scope.set_slot(Rc::new(RefCell::new(JsState {
+                    handler: None,
+                    timer: None,
+                    tasks: TaskHandler::new(),
+                    scheduler_tx,
+                })));
 
                 let context = Global::new(scope, context);
 
                 context
             };
 
-            JsRuntime { isolate, context }
+            JsRuntime {
+                isolate,
+                context,
+                callback_rx,
+                callback_tx,
+                scheduler_rx,
+            }
         };
 
         if !from_snapshot {
@@ -483,7 +473,83 @@ impl JsRuntime {
         }
     }
 
-    pub async fn run_event_loop<'a>(&mut self) {
+    /// Deliver a completed fetch result to the stored JS callback
+    fn deliver_callback(scope: &mut v8::ContextScope<v8::HandleScope>, msg: CallbackMessage) {
+        let callback = {
+            let state = scope.get_slot::<JsStateRef>().unwrap();
+            let mut state = state.borrow_mut();
+            state.tasks.tasks.remove(&msg.id)
+        };
+
+        let callback = match callback {
+            Some(cb) => v8::Local::new(scope, cb),
+            None => return,
+        };
+
+        // Build response object matching what fetch.js expects:
+        // sendResponse({ body, options: { status, statusText, headers } })
+        let response = v8::Object::new(scope);
+
+        let body = v8::String::new(scope, &msg.body).unwrap();
+        utils::assign(scope, response, "body", body.into());
+
+        let options = v8::Object::new(scope);
+
+        let status = v8::Integer::new(scope, msg.status as i32);
+        utils::assign(scope, options, "status", status.into());
+
+        let status_text = v8::String::new(scope, "OK").unwrap();
+        utils::assign(scope, options, "statusText", status_text.into());
+
+        let headers = v8::Object::new(scope);
+        utils::assign(scope, options, "headers", headers.into());
+
+        utils::assign(scope, response, "options", options.into());
+
+        let undefined = v8::undefined(scope).into();
+        callback.call(scope, undefined, &[response.into()]);
+    }
+
+    pub async fn run_event_loop(&mut self) {
+        // Take scheduler_rx and spawn the scheduler task
+        let mut scheduler_rx = {
+            let (_, dummy_rx) = tokio::sync::mpsc::unbounded_channel();
+            std::mem::replace(&mut self.scheduler_rx, dummy_rx)
+        };
+
+        let callback_tx = self.callback_tx.clone();
+
+        // Scheduler: receives fetch requests, spawns async HTTP tasks,
+        // sends results back through callback_tx
+        tokio::spawn(async move {
+            while let Some(msg) = scheduler_rx.recv().await {
+                let tx = callback_tx.clone();
+
+                tokio::spawn(async move {
+                    let response = match reqwest::get(&msg.url).await {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let body = resp.text().await.unwrap_or_default();
+                            CallbackMessage {
+                                id: msg.id,
+                                status,
+                                body,
+                            }
+                        }
+                        Err(e) => CallbackMessage {
+                            id: msg.id,
+                            status: 0,
+                            body: format!("Fetch error: {}", e),
+                        },
+                    };
+
+                    let _ = tx.send(response);
+                });
+            }
+        });
+
+        let callback_rx = &mut self.callback_rx;
+
         let scope = &mut HandleScope::new(&mut self.isolate);
         let context = Local::new(scope, &self.context);
         let scope = &mut ContextScope::new(scope, context);
@@ -491,13 +557,67 @@ impl JsRuntime {
         loop {
             scope.perform_microtask_checkpoint();
 
-            let timers_task = tokio::macros::support::poll_fn(|cx| Self::poll_timer(cx, scope));
+            // Drain completed async callbacks
+            while let Ok(msg) = callback_rx.try_recv() {
+                Self::deliver_callback(scope, msg);
+                scope.perform_microtask_checkpoint();
+            }
 
-            let empty = timers_task.await;
+            // Check what's still pending
+            let has_timer = {
+                let state = scope.get_slot::<JsStateRef>().unwrap();
+                state.borrow().timer.is_some()
+            };
 
-            // Check if we are done
-            if empty {
+            let has_tasks = {
+                let state = scope.get_slot::<JsStateRef>().unwrap();
+                !state.borrow().tasks.tasks.is_empty()
+            };
+
+            if !has_timer && !has_tasks {
                 break;
+            }
+
+            // Wait for something to happen
+            if has_timer && !has_tasks {
+                // Only timers pending
+                let empty = tokio::macros::support::poll_fn(|cx| Self::poll_timer(cx, scope)).await;
+
+                if empty {
+                    break;
+                }
+            } else if !has_timer && has_tasks {
+                // Only async tasks pending: block until a result arrives
+                if let Some(msg) = callback_rx.recv().await {
+                    Self::deliver_callback(scope, msg);
+                    scope.perform_microtask_checkpoint();
+                }
+            } else {
+                // Both timers and async tasks: poll timer, wake on short interval to check callbacks
+                tokio::macros::support::poll_fn(|cx| {
+                    // Check callbacks first
+                    if let Ok(msg) = callback_rx.try_recv() {
+                        Self::deliver_callback(scope, msg);
+                        scope.perform_microtask_checkpoint();
+                        return std::task::Poll::Ready(());
+                    }
+
+                    // Poll timer
+                    if let std::task::Poll::Ready(_) = Self::poll_timer(cx, scope) {
+                        return std::task::Poll::Ready(());
+                    }
+
+                    // Wake again soon to check callbacks
+                    let waker = cx.waker().clone();
+
+                    tokio::task::spawn(async move {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                        waker.wake();
+                    });
+
+                    std::task::Poll::Pending
+                })
+                .await;
             }
         }
     }

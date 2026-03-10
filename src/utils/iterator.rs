@@ -81,40 +81,42 @@ impl<'a> Iterator for ArrayIter<'a> {
  * Object iterator
  */
 
- pub trait ObjectIterExt {
-  fn iter<'a>(&'a self, scope: &'a mut v8::HandleScope<'a>) -> ObjectIter<'a>;
+pub trait ObjectIterExt {
+    fn iter<'a>(&'a self, scope: &'a mut v8::HandleScope<'a>) -> ObjectIter<'a>;
 }
 
 impl ObjectIterExt for v8::Object {
-  fn iter<'a>(&'a self, scope: &'a mut v8::HandleScope<'a>) -> ObjectIter<'a> {
-      let names = self.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()).unwrap();
-      ObjectIter {
-          scope,
-          obj: self,
-          names,
-          index: 0,
-      }
-  }
+    fn iter<'a>(&'a self, scope: &'a mut v8::HandleScope<'a>) -> ObjectIter<'a> {
+        let names = self
+            .get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+            .unwrap();
+        ObjectIter {
+            scope,
+            obj: self,
+            names,
+            index: 0,
+        }
+    }
 }
 
 pub struct ObjectIter<'a> {
-  scope: &'a mut v8::HandleScope<'a>,
-  obj: &'a v8::Object,
-  names: v8::Local<'a, v8::Array>,
-  index: u32,
+    scope: &'a mut v8::HandleScope<'a>,
+    obj: &'a v8::Object,
+    names: v8::Local<'a, v8::Array>,
+    index: u32,
 }
 
 impl<'a> Iterator for ObjectIter<'a> {
-  type Item = (v8::Local<'a, v8::Value>, v8::Local<'a, v8::Value>);
+    type Item = (v8::Local<'a, v8::Value>, v8::Local<'a, v8::Value>);
 
-  fn next(&mut self) -> Option<Self::Item> {
-      if self.index < self.names.length() {
-          let key = self.names.get_index(&mut self.scope, self.index).unwrap();
-          let value = self.obj.get(&mut self.scope, key).unwrap();
-          self.index += 1;
-          Some((key, value))
-      } else {
-          None
-      }
-  }
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.names.length() {
+            let key = self.names.get_index(&mut self.scope, self.index).unwrap();
+            let value = self.obj.get(&mut self.scope, key).unwrap();
+            self.index += 1;
+            Some((key, value))
+        } else {
+            None
+        }
+    }
 }
